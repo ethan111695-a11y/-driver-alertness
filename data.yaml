@@ -1,0 +1,7 @@
+# YOLO 資料集設定（本地與 Colab 共用，path 依實際位置調整）
+path: dataset
+train: images/train
+val: images/val
+names:
+  0: awake
+  1: drowsy

@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+dataset/
+public_dataset/
+public_yawning/
+merged_dataset/
+*.zip
+runs/
+alert_log.csv
+.DS_Store
+Thumbs.db
