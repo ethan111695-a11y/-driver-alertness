@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>駕駛清醒度偵測</title>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js"></script>
+<style>
+  body{font-family:system-ui,sans-serif;margin:0;background:#111;color:#eee;text-align:center}
+  #wrap{position:relative;max-width:640px;margin:0 auto}
+  video{width:100%;display:block;background:#000}
+  canvas{position:absolute;inset:0;width:100%;height:100%}
+  #state{font-size:2rem;font-weight:700;padding:.5rem}
+  .ok{color:#4caf50}.warn{color:#ffb300}.alarm{color:#f44336}.none{color:#999}
+  button{font-size:1rem;padding:.6rem 1.2rem;margin:.3rem;border-radius:.5rem;border:0;background:#1976d2;color:#fff}
+  #info{font-size:1.1rem;line-height:1.7;padding:.5rem}
+  input[type=range]{width:60%}
+</style>
+</head>
+<body>
+<div id="state" class="none">尚未啟動</div>
+<div style="max-width:640px;margin:0 auto;padding:0 .5rem">
+  <div style="display:flex;justify-content:space-between"><span>清醒度分數</span><span id="scoreVal">--</span></div>
+  <div style="background:#333;border-radius:.5rem;height:1.4rem;overflow:hidden">
+    <div id="scoreBar" style="height:100%;width:100%;background:#4caf50;transition:width .3s,background .3s"></div>
+  </div>
+  <div id="scoreDetail" style="font-size:.95rem;color:#bbb;padding:.3rem"></div>
+</div>
+<div id="wrap">
+  <video id="cam" autoplay playsinline muted></video>
+  <canvas id="overlay"></canvas>
+</div>
+<div>
+  <button id="startBtn">啟動鏡頭偵測</button>
+  <button id="hrBtn">連接手表心率</button>
+  <button id="baseBtn">校準心率基準</button>
+</div>
+<div id="info">
+  心率：<span id="hr">--</span> bpm（基準 <span id="base">未校準</span>）<br>
+  模擬心率：<input type="range" id="simHr" min="40" max="120" value="72"> <span id="simVal">72</span> bpm
+  <label><input type="checkbox" id="useSim"> 使用模擬心率</label><br>
+  <span id="detail"></span>
+</div>
+<script>
+const video=document.getElementById('cam'),canvas=document.getElementById('overlay'),ctx=canvas.getContext('2d');
+const stateEl=document.getElementById('state'),detailEl=document.getElementById('detail');
+let session=null,running=false;
+let hr=null,hrAt=0,hrBase=null,calibrating=null,calTimer=null;
+let drowsySince=null,lastDrowsyAt=0,lastBeepAt=0;
+
+document.getElementById('simHr').oninput=e=>document.getElementById('simVal').textContent=e.target.value;
+function currentHr(){
+  if(document.getElementById('useSim').checked) return +document.getElementById('simHr').value;
+  // 手表斷線或超過 10 秒沒更新，就當作沒有心率，避免拿舊數字判斷
+  return (hr && performance.now()-hrAt<10000) ? hr : null;
+}
+document.getElementById('baseBtn').onclick=()=>{
+  if(calTimer) return;
+  calibrating=[];stateEl.textContent='校準中：保持清醒放鬆 15 秒';
+  // 每 0.5 秒取樣一次，不依賴鏡頭是否已啟動，模擬心率也能校準
+  calTimer=setInterval(()=>{const h=currentHr();if(h)calibrating.push(h);},500);
+  setTimeout(()=>{
+    clearInterval(calTimer);calTimer=null;
+    if(calibrating&&calibrating.length>3){
+      hrBase=Math.round(calibrating.reduce((a,b)=>a+b,0)/calibrating.length);
+      document.getElementById('base').textContent=hrBase+' bpm';
+      stateEl.textContent='校準完成：基準 '+hrBase+' bpm';
+    }else alert('校準失敗：沒有讀到心率，先連手表或勾選模擬心率');
+    calibrating=null;
+  },15000);
+};
+document.getElementById('hrBtn').onclick=async()=>{
+  try{
+    const dev=await navigator.bluetooth.requestDevice({filters:[{services:['heart_rate']}]});
+    const server=await dev.gatt.connect();
+    const svc=await server.getPrimaryService('heart_rate');
+    const ch=await svc.getCharacteristic('heart_rate_measurement');
+    await ch.startNotifications();
+    ch.addEventListener('characteristicvaluechanged',e=>{
+      const v=e.target.value,flags=v.getUint8(0);
+      hr=(flags&1)?v.getUint16(1,true):v.getUint8(1);hrAt=performance.now();
+      document.getElementById('hr').textContent=hr;
+    });
+    alert('心率已連接：'+dev.name);
+  }catch(err){alert('心率連接失敗：'+err.message);}
+};
+document.getElementById('startBtn').onclick=async()=>{
+  if(running)return;
+  stateEl.textContent='載入模型中…';
+  session=await ort.InferenceSession.create('best.onnx',{executionProviders:['wasm']});
+  const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'},audio:false});
+  video.srcObject=stream;
+  await video.play();
+  canvas.width=video.videoWidth;canvas.height=video.videoHeight;
+  running=true;loop();
+};
+const off=document.createElement('canvas');off.width=off.height=640;
+const octx=off.getContext('2d',{willReadFrequently:true});
+function preprocess(){
+  const vw=video.videoWidth,vh=video.videoHeight,s=Math.min(640/vw,640/vh);
+  const dw=Math.round(vw*s),dh=Math.round(vh*s),dx=(640-dw)/2,dy=(640-dh)/2;
+  octx.fillStyle='#727272';octx.fillRect(0,0,640,640);
+  octx.drawImage(video,dx,dy,dw,dh);
+  const img=octx.getImageData(0,0,640,640).data;
+  const data=new Float32Array(3*640*640);
+  for(let i=0;i<640*640;i++){
+    data[i]=img[i*4]/255;data[640*640+i]=img[i*4+1]/255;data[2*640*640+i]=img[i*4+2]/255;
+  }
+  return{input:new ort.Tensor('float32',data,[1,3,640,640]),s,dx,dy};
+}
+function iou(a,b){
+  const x1=Math.max(a.x1,b.x1),y1=Math.max(a.y1,b.y1),x2=Math.min(a.x2,b.x2),y2=Math.min(a.y2,b.y2);
+  const inter=Math.max(0,x2-x1)*Math.max(0,y2-y1);
+  return inter/((a.x2-a.x1)*(a.y2-a.y1)+(b.x2-b.x1)*(b.y2-b.y1)-inter);
+}
+async function loop(){
+  if(!running)return;
+  const{input,s,dx,dy}=preprocess();
+  const out=await session.run({[session.inputNames[0]]:input});
+  const t=out[session.outputNames[0]],d=t.data,n=t.dims[2]; // [1,6,8400]
+  let boxes=[];
+  for(let i=0;i<n;i++){
+    const awake=d[4*n+i],drowsy=d[5*n+i];
+    const cls=drowsy>awake?1:0,conf=Math.max(awake,drowsy);
+    if(conf<0.4)continue;
+    const cx=d[i],cy=d[n+i],w=d[2*n+i],h=d[3*n+i];
+    boxes.push({cls,conf,x1:(cx-w/2-dx)/s,y1:(cy-h/2-dy)/s,x2:(cx+w/2-dx)/s,y2:(cy+h/2-dy)/s});
+  }
+  boxes.sort((a,b)=>b.conf-a.conf);
+  const kept=[];
+  for(const b of boxes)if(!kept.some(k=>k.cls===b.cls&&iou(k,b)>0.45))kept.push(b);
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  let bestAwake=0,bestDrowsy=0;
+  for(const b of kept){
+    ctx.strokeStyle=b.cls?'#f44336':'#4caf50';ctx.lineWidth=3;
+    ctx.strokeRect(b.x1,b.y1,b.x2-b.x1,b.y2-b.y1);
+    ctx.fillStyle=ctx.strokeStyle;ctx.font='20px sans-serif';
+    ctx.fillText((b.cls?'drowsy ':'awake ')+b.conf.toFixed(2),b.x1,b.y1-5);
+    if(b.cls)bestDrowsy=Math.max(bestDrowsy,b.conf);else bestAwake=Math.max(bestAwake,b.conf);
+  }
+  judge(bestAwake,bestDrowsy);
+  requestAnimationFrame(loop);
+}
+let audioCtx=null;
+function beep(){
+  audioCtx=audioCtx||new(window.AudioContext||window.webkitAudioContext)();
+  const o=audioCtx.createOscillator(),g=audioCtx.createGain();
+  o.frequency.value=880;g.gain.value=0.2;o.connect(g);g.connect(audioCtx.destination);
+  o.start();o.stop(audioCtx.currentTime+0.4);
+  if(navigator.vibrate)navigator.vibrate(300);
+}
+const eyeHistory=[];
+function judge(awake,drowsy){
+  const now=performance.now(),h=currentHr();
+  const isDrowsy=drowsy>0.6&&drowsy>=awake;
+  if(isDrowsy){if(!drowsySince)drowsySince=now;lastDrowsyAt=now;}
+  else if(now-lastDrowsyAt>500)drowsySince=null;
+  const held=drowsySince?(now-drowsySince)/1000:0;
+  eyeHistory.push({t:now,d:isDrowsy});
+  while(eyeHistory.length&&now-eyeHistory[0].t>60000)eyeHistory.shift();
+  const perclos=eyeHistory.length?eyeHistory.filter(e=>e.d).length/eyeHistory.length:0;
+  const eyeRisk=Math.min(1,0.35*drowsy+0.45*Math.min(held/2,1)+0.2*Math.min(perclos/0.3,1));
+  let hrRisk=0,hrNote='未校準';
+  if(h&&hrBase){
+    const drop=(hrBase-h)/hrBase;
+    hrRisk=Math.max(0,Math.min(1,drop/0.15));
+    hrNote=drop>0?('低於基準 '+(drop*100).toFixed(0)+'%'):'正常';
+  }
+  const hasHr=!!(h&&hrBase);
+  const risk=hasHr?0.7*eyeRisk+0.3*hrRisk:eyeRisk;
+  const score=Math.round(100*(1-risk));
+  // 融合門檻：心率正常時要持續閉眼 2.5 秒才警報（擋低頭誤判）；
+  // 心率越低於基準，門檻越短，最短 1.0 秒。沒有心率時維持 1.5 秒。
+  const heldLimit=hasHr?(2.5-1.5*hrRisk):1.5;
+  const noFace=!awake&&!drowsy;
+  const bar=document.getElementById('scoreBar');
+  bar.style.width=(noFace?0:score)+'%';
+  bar.style.background=noFace?'#666':score>=70?'#4caf50':score>=45?'#ffb300':'#f44336';
+  document.getElementById('scoreVal').textContent=noFace?'--':score+' / 100';
+  document.getElementById('scoreDetail').textContent=
+    '眼睛風險 '+(eyeRisk*100).toFixed(0)+'（權重 '+(hasHr?70:100)+'%）｜心率風險 '+(hrRisk*100).toFixed(0)+'（權重 '+(hasHr?30:0)+'%，'+hrNote+'）｜PERCLOS '+(perclos*100).toFixed(0)+'%';
+  let state,cls;
+  if(noFace){state='NO FACE';cls='none';}
+  else if(held>=heldLimit||(hasHr&&score<45&&held>=0.8)){state='ALARM 警報';cls='alarm';}
+  else if(score<70||isDrowsy){state='注意：疲乏跡象';cls='warn';}
+  else{state='AWAKE 清醒';cls='ok';}
+  stateEl.textContent=state;stateEl.className=cls;
+  detailEl.textContent='awake '+awake.toFixed(2)+'｜drowsy '+drowsy.toFixed(2)+'｜持續 '+held.toFixed(1)+'s（警報門檻 '+heldLimit.toFixed(1)+'s）｜心率 '+(h??'--');
+  // 警報持續期間每秒重複嗶聲＋震動，不是只響一次
+  if(state.startsWith('ALARM')&&now-lastBeepAt>=1000){beep();lastBeepAt=now;}
+}
+</script>
+</body>
+</html>

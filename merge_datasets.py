@@ -25,6 +25,13 @@ PUBLIC_DIR = "public_dataset"   # 下載解壓後的公開資料集資料夾
 OWN_DIR = "dataset"             # capture_frames.py 拍的自己資料
 OUT_DIR = "merged_dataset"
 
+# 自己的照片在 train 裡複製幾份（oversampling）。
+# 公開資料約 4,135 張標籤、自己的只有 400 張（不到一成），
+# 不加權的話模型幾乎只學公開資料，還是認不得本人和自己的鏡頭角度。
+# train 複製 3 份後，自己的照片約占 train 兩成；val 不複製，
+# 保留誠實的驗證（mAP 才不會被重複照片灌水）。
+OWN_TRAIN_REPEAT = 3
+
 # None = 自動依 public_dataset/data.yaml 的 names 對應（建議）
 # 只有自動對應失敗、且你很確定順序時，才手動改成例如 {0: 1, 1: 0}
 PUBLIC_CLASS_MAP = None
@@ -116,7 +123,7 @@ def valid_box(parts):
     return 0 <= x <= 1 and 0 <= y <= 1 and 0 < w <= 1 and 0 < h <= 1
 
 
-def copy_split(src_root, prefix, class_map, counts):
+def copy_split(src_root, prefix, class_map, counts, train_repeat=1):
     skipped = 0
     for split, (img_dir, lbl_dir) in find_split_dirs(src_root).items():
         out_img = os.path.join(OUT_DIR, "images", split)
@@ -129,7 +136,7 @@ def copy_split(src_root, prefix, class_map, counts):
             if not os.path.exists(label_path):
                 skipped += 1
                 continue
-            lines = []
+            lines, mapped_ids = [], []
             with open(label_path, encoding="utf-8") as f:
                 for line in f:
                     parts = line.split()
@@ -140,15 +147,21 @@ def copy_split(src_root, prefix, class_map, counts):
                     if mapped is None:
                         continue
                     lines.append(" ".join([str(mapped)] + parts[1:]))
-                    counts[(split, mapped)] = counts.get((split, mapped), 0) + 1
+                    mapped_ids.append(mapped)
             if not lines:
                 continue
-            new_stem = f"{prefix}_{stem}"
-            shutil.copy(os.path.join(img_dir, fname),
-                        os.path.join(out_img, new_stem + ext))
-            with open(os.path.join(out_lbl, new_stem + ".txt"),
-                      "w", encoding="utf-8") as f:
-                f.write("\n".join(lines) + "\n")
+            # 只有 train 可以複製加權；val 永遠只放一份
+            repeat = train_repeat if split == "train" else 1
+            for r in range(repeat):
+                suffix = "" if r == 0 else f"_r{r + 1}"
+                new_stem = f"{prefix}_{stem}{suffix}"
+                shutil.copy(os.path.join(img_dir, fname),
+                            os.path.join(out_img, new_stem + ext))
+                with open(os.path.join(out_lbl, new_stem + ".txt"),
+                          "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+                for mapped in mapped_ids:
+                    counts[(split, mapped)] = counts.get((split, mapped), 0) + 1
     return skipped
 
 
@@ -168,7 +181,10 @@ def main():
     else:
         print(f"找不到 {PUBLIC_DIR}，只合併自己的資料。")
     if os.path.isdir(OWN_DIR):
-        copy_split(OWN_DIR, "own", {0: 0, 1: 1}, counts)
+        copy_split(OWN_DIR, "own", {0: 0, 1: 1}, counts,
+                   train_repeat=OWN_TRAIN_REPEAT)
+        print(f"自己的照片：train 已複製 {OWN_TRAIN_REPEAT} 份加權"
+              "（val 不複製，驗證保持誠實）")
     else:
         print(f"找不到 {OWN_DIR}，只合併公開資料。")
 
